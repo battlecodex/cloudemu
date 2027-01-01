@@ -164,6 +164,43 @@ func (m *Mock) UpdateMessage(
 	return result, err
 }
 
+// DeleteMessageByID deletes a dequeued message only when both messageID and
+// popReceipt match the same locked message (Azure Delete Message).
+func (m *Mock) DeleteMessageByID(ctx context.Context, queueURL, messageID, popReceipt string) error {
+	if err := m.CheckPopReceipt(popReceipt); err != nil {
+		return err
+	}
+
+	qd, ok := m.queues.Get(queueURL)
+	if !ok {
+		return cerrors.Newf(cerrors.NotFound, "queue %q not found", queueURL)
+	}
+
+	if err := qd.rt.Mutate(func(r *queueRuntime) error {
+		i, err := m.lockedMessage(qd, r, popReceipt)
+		if err != nil {
+			return err
+		}
+
+		if r.messages[i].ID != messageID {
+			return cerrors.Newf(
+				cerrors.NotFound, "message %q with the specified pop receipt was not found", messageID,
+			)
+		}
+
+		r.ownMessages()
+		r.messages = slices.Delete(r.messages, i, i+1)
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	m.emitMetric(ctx, qd.info.Name, map[string]float64{"CompletedMessages": 1})
+
+	return nil
+}
+
 // GetQueueMetadata reports the approximate visible-message count and the queue's
 // user metadata (Azure Get Queue Metadata).
 func (m *Mock) GetQueueMetadata(_ context.Context, queueURL string) (driver.AzureQueueMetadata, error) {

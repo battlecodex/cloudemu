@@ -19910,6 +19910,10 @@
             "doc": "CheckStorageQueueName refuses a name Queue Storage does not allow."
           },
           {
+            "name": "DeleteMessageByID",
+            "doc": "DeleteMessageByID deletes a dequeued message only when both messageID and"
+          },
+          {
             "name": "DequeueMessages",
             "doc": "DequeueMessages retrieves up to maxMessages visible messages, hiding them"
           },

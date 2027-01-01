@@ -125,6 +125,59 @@ func TestQueueUpdateMessageBadReceipt(t *testing.T) {
 	}
 }
 
+// TestQueueDeleteMessageMismatchedID covers #2569 (AZ-311): Delete Message with
+// the id of one message and the pop receipt of another returns 404 and keeps
+// both messages.
+func TestQueueDeleteMessageMismatchedID(t *testing.T) {
+	ctx := context.Background()
+	qc := newQueueClient(t, "prq")
+
+	for _, body := range []string{"A", "B"} {
+		if _, err := qc.EnqueueMessage(ctx, body, nil); err != nil {
+			t.Fatalf("EnqueueMessage %s: %v", body, err)
+		}
+	}
+
+	deq, err := qc.DequeueMessages(ctx, &azqueue.DequeueMessagesOptions{
+		NumberOfMessages:  to.Ptr(int32(2)),
+		VisibilityTimeout: to.Ptr(int32(30)),
+	})
+	if err != nil {
+		t.Fatalf("DequeueMessages: %v", err)
+	}
+
+	if len(deq.Messages) != 2 {
+		t.Fatalf("dequeued %d messages, want 2", len(deq.Messages))
+	}
+
+	m1, m2 := deq.Messages[0], deq.Messages[1]
+	if _, err := qc.DeleteMessage(ctx, *m1.MessageID, *m2.PopReceipt, nil); err == nil {
+		t.Fatal("DeleteMessage with mismatched id/popReceipt succeeded, want 404")
+	}
+
+	props, err := qc.GetProperties(ctx, nil)
+	if err != nil {
+		t.Fatalf("GetProperties: %v", err)
+	}
+
+	if props.ApproximateMessagesCount == nil || *props.ApproximateMessagesCount != 2 {
+		t.Fatalf("count after refused delete = %v, want 2", props.ApproximateMessagesCount)
+	}
+
+	if _, err := qc.DeleteMessage(ctx, *m1.MessageID, *m1.PopReceipt, nil); err != nil {
+		t.Fatalf("DeleteMessage with matching id/popReceipt: %v", err)
+	}
+
+	props, err = qc.GetProperties(ctx, nil)
+	if err != nil {
+		t.Fatalf("GetProperties after valid delete: %v", err)
+	}
+
+	if props.ApproximateMessagesCount == nil || *props.ApproximateMessagesCount != 1 {
+		t.Fatalf("count after valid delete = %v, want 1", props.ApproximateMessagesCount)
+	}
+}
+
 // TestQueueGetPropertiesAndSetMetadata covers finding #6: queue metadata and the
 // approximate message count are served.
 func TestQueueGetPropertiesAndSetMetadata(t *testing.T) {

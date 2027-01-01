@@ -124,6 +124,21 @@ func (a *API) DeleteMessageBatch(ctx context.Context, queue string, entries []dr
 		})
 }
 
+func (a *API) DeleteMessageByID(ctx context.Context, queueURL string, messageID string, popReceipt string) error {
+	ctx, done := lifecycle.Boundary(ctx)
+	defer done()
+
+	if a.chain == nil {
+		return a.Mock.DeleteMessageByID(ctx, queueURL, messageID, popReceipt)
+	}
+
+	return intercept.CallE(ctx, a.chain, config.Op{Service: "messagequeue", Native: a.native, Operation: "DeleteMessageByID", CanFail: true},
+		func() map[string]any {
+			return map[string]any{"queueURL": queueURL, "messageID": messageID, "popReceipt": popReceipt}
+		},
+		func(ctx context.Context) error { return a.Mock.DeleteMessageByID(ctx, queueURL, messageID, popReceipt) })
+}
+
 func (a *API) DeleteNamespace(ctx context.Context, ref driver.AzureNamespaceRef) (bool, error) {
 	ctx, done := lifecycle.Boundary(ctx)
 	defer done()

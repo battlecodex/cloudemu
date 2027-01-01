@@ -79,3 +79,39 @@ func TestStorageQueueAgain(t *testing.T) {
 	_, err = m.StorageQueueURL("ghost")
 	assert.True(t, cerrors.IsNotFound(err))
 }
+
+func TestDeleteMessageByID(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newTestMock()
+
+	info, err := m.CreateQueue(ctx, driver.QueueConfig{Name: "prq"})
+	require.NoError(t, err)
+
+	_, err = m.SendMessage(ctx, driver.SendMessageInput{QueueURL: info.URL, Body: "A"})
+	require.NoError(t, err)
+	_, err = m.SendMessage(ctx, driver.SendMessageInput{QueueURL: info.URL, Body: "B"})
+	require.NoError(t, err)
+
+	msgs, err := m.DequeueMessages(ctx, info.URL, 2, 30)
+	require.NoError(t, err)
+	require.Len(t, msgs, 2)
+
+	// Mismatched id/receipt must fail with NotFound and keep both messages.
+	err = m.DeleteMessageByID(ctx, info.URL, msgs[0].MessageID, msgs[1].ReceiptHandle)
+	assert.True(t, cerrors.IsNotFound(err), "mismatched delete err = %v, want NotFound", err)
+
+	meta, err := m.GetQueueMetadata(ctx, info.URL)
+	require.NoError(t, err)
+	assert.Equal(t, 2, meta.ApproximateMessageCount)
+
+	// Empty pop receipt fails with InvalidArgument.
+	err = m.DeleteMessageByID(ctx, info.URL, msgs[0].MessageID, "")
+	assert.True(t, cerrors.IsInvalidArgument(err))
+
+	// Matching id/receipt deletes only that message.
+	require.NoError(t, m.DeleteMessageByID(ctx, info.URL, msgs[0].MessageID, msgs[0].ReceiptHandle))
+
+	meta, err = m.GetQueueMetadata(ctx, info.URL)
+	require.NoError(t, err)
+	assert.Equal(t, 1, meta.ApproximateMessageCount)
+}
