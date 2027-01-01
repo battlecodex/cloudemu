@@ -2,6 +2,7 @@ package tablestorage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -401,5 +402,53 @@ func TestCheckTable(t *testing.T) {
 
 	if err := m.CheckTableACL(ctx, "ghosts"); cerrors.ReasonOf(err) != "TableNotFound" {
 		t.Errorf("policies of a missing table: err = %v, want TableNotFound", err)
+	}
+}
+
+// TestDoubleTypePreserved verifies whole-valued Doubles stay float64 while
+// untyped integer JSON numbers become int32, and Edm.Double coerces to float64.
+func TestDoubleTypePreserved(t *testing.T) {
+	ctx := context.Background()
+	m := newMock(t)
+
+	if err := m.CreateTable(ctx, "nums"); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+
+	seed(t, m, "nums", "p", "1", driver.Entity{
+		"WholeDouble":                    json.Number("1.0"),
+		"FracDouble":                     json.Number("1.5"),
+		"ExpDouble":                      json.Number("1e2"),
+		"TypedDouble":                    json.Number("2"),
+		"TypedDouble" + odataTypeSuffix:  edmDouble,
+		"StringDouble":                   "3",
+		"StringDouble" + odataTypeSuffix: edmDouble,
+		"NativeDouble":                   float64(4.0),
+		"Int":                            json.Number("5"),
+		"ZeroDouble":                     json.Number("0.0"),
+	})
+
+	ent, err := m.GetEntity(ctx, "nums", "p", "1")
+	if err != nil {
+		t.Fatalf("GetEntity: %v", err)
+	}
+
+	for name, want := range map[string]float64{
+		"WholeDouble":  1.0,
+		"FracDouble":   1.5,
+		"ExpDouble":    100.0,
+		"TypedDouble":  2.0,
+		"StringDouble": 3.0,
+		"NativeDouble": 4.0,
+		"ZeroDouble":   0.0,
+	} {
+		got, ok := ent[name].(float64)
+		if !ok || got != want {
+			t.Errorf("%s = %#v (%T), want float64(%v)", name, ent[name], ent[name], want)
+		}
+	}
+
+	if got, ok := ent["Int"].(int32); !ok || got != 5 {
+		t.Errorf("Int = %#v (%T), want int32(5)", ent["Int"], ent["Int"])
 	}
 }

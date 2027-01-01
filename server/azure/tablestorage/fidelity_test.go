@@ -3,6 +3,7 @@ package tablestorage_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -197,5 +198,130 @@ func TestGetEntitySingleKeyPredicateRejected(t *testing.T) {
 	}
 	if code := status("/kpt(PartitionKey='org',RowKey='alice')"); code != http.StatusOK {
 		t.Fatalf("both-keys predicate status = %d, want 200", code)
+	}
+}
+
+// TestWholeDoubleRoundTrip covers #2579: a Double with a whole value (1.0)
+// keeps its decimal point on POST echo, GET, and query, while an integer (1)
+// stays an integer without a decimal point.
+func TestWholeDoubleRoundTrip(t *testing.T) {
+	_, ts := newTableClient(t, "nums")
+
+	postBody := `{"PartitionKey":"p","RowKey":"1","d":1.0,"z":0.0,"n":-2.0,"f":1.5,"i":1,"t":3,"t@odata.type":"Edm.Double"}`
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/nums", strings.NewReader(postBody))
+	if err != nil {
+		t.Fatalf("new POST request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST entity: %v", err)
+	}
+
+	postRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST status = %d (%s), want 201", resp.StatusCode, postRaw)
+	}
+
+	assertWholeDoubleJSON(t, "POST", string(postRaw))
+
+	getReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/nums(PartitionKey='p',RowKey='1')", nil)
+	if err != nil {
+		t.Fatalf("new GET request: %v", err)
+	}
+
+	getReq.Header.Set("Accept", "application/json")
+
+	getResp, err := ts.Client().Do(getReq)
+	if err != nil {
+		t.Fatalf("GET entity: %v", err)
+	}
+
+	getRaw, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d (%s), want 200", getResp.StatusCode, getRaw)
+	}
+
+	assertWholeDoubleJSON(t, "GET", string(getRaw))
+
+	qReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/nums()", nil)
+	if err != nil {
+		t.Fatalf("new query request: %v", err)
+	}
+
+	qReq.Header.Set("Accept", "application/json")
+
+	qResp, err := ts.Client().Do(qReq)
+	if err != nil {
+		t.Fatalf("query entities: %v", err)
+	}
+
+	qRaw, _ := io.ReadAll(qResp.Body)
+	qResp.Body.Close()
+
+	if qResp.StatusCode != http.StatusOK {
+		t.Fatalf("query status = %d (%s), want 200", qResp.StatusCode, qRaw)
+	}
+
+	assertWholeDoubleJSON(t, "QUERY", string(qRaw))
+}
+
+func assertWholeDoubleJSON(t *testing.T, label, body string) {
+	t.Helper()
+
+	for _, want := range []string{`"d":1.0`, `"z":0.0`, `"n":-2.0`, `"f":1.5`, `"t":3.0`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("%s body missing %s: %s", label, want, body)
+		}
+	}
+
+	if !strings.Contains(body, `"i":1,`) && !strings.Contains(body, `"i":1}`) {
+		t.Errorf("%s body did not keep integer \"i\":1: %s", label, body)
+	}
+}
+
+// TestWholeDoubleBatchInsert covers #2579 on the $batch insert path.
+func TestWholeDoubleBatchInsert(t *testing.T) {
+	_, ts := newTableClient(t, "batchnums")
+
+	contentType, body := buildRawBatch(t, "batchnums", [][]byte{
+		[]byte(`{"PartitionKey":"p","RowKey":"1","x":1.0,"i":1}`),
+	})
+
+	postRawBatch(t, ts.URL, contentType, body)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/batchnums(PartitionKey='p',RowKey='1')", nil)
+	if err != nil {
+		t.Fatalf("new GET request: %v", err)
+	}
+
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET entity: %v", err)
+	}
+
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d (%s), want 200", resp.StatusCode, raw)
+	}
+
+	got := string(raw)
+	if !strings.Contains(got, `"x":1.0`) {
+		t.Errorf("batch GET body missing \"x\":1.0: %s", got)
+	}
+
+	if !strings.Contains(got, `"i":1,`) && !strings.Contains(got, `"i":1}`) {
+		t.Errorf("batch GET body did not keep integer \"i\":1: %s", got)
 	}
 }

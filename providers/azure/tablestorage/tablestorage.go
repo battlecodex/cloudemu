@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,9 @@ const (
 	// edmInt64 is the OData type for a 64-bit integer, which Azure encodes on the
 	// wire as a JSON string alongside an odataTypeSuffix companion.
 	edmInt64 = "Edm.Int64"
+
+	// edmDouble is the OData type for a 64-bit IEEE-754 floating-point number.
+	edmDouble = "Edm.Double"
 )
 
 // storedEntity is one row plus its server-maintained system properties.
@@ -352,24 +356,82 @@ func sanitize(e driver.Entity) driver.Entity {
 }
 
 // coerceEDMTypes converts wire-encoded typed properties into native Go values so
-// $filter comparisons operate on numbers rather than strings. Azure encodes an
-// Edm.Int64 as a JSON string with an "<name>@odata.type" companion; we parse it
-// to int64 and keep the companion so reads re-emit the type annotation.
+// $filter comparisons operate on numbers rather than strings and Doubles keep
+// their float64 type. Azure encodes an Edm.Int64 as a JSON string with an
+// "<name>@odata.type" companion (parsed to int64), a JSON number containing a
+// decimal point or exponent as Edm.Double (float64), and a whole JSON number
+// without an annotation as Edm.Int32 (int32).
 func coerceEDMTypes(e driver.Entity) {
 	for k, v := range e {
 		edmType, _ := e[k+odataTypeSuffix].(string)
-		if edmType != edmInt64 {
-			continue
-		}
+		e[k] = coerceValue(v, edmType)
+	}
+}
 
-		s, ok := v.(string)
-		if !ok {
-			continue
-		}
+func coerceValue(v any, edmType string) any {
+	if n, ok := v.(json.Number); ok {
+		return coerceJSONNumber(n, edmType)
+	}
 
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-			e[k] = n
+	switch edmType {
+	case edmInt64:
+		if s, ok := v.(string); ok {
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return n
+			}
 		}
+	case edmDouble:
+		if f, ok := toDouble(v); ok {
+			return f
+		}
+	}
+
+	return v
+}
+
+func coerceJSONNumber(n json.Number, edmType string) any {
+	raw := n.String()
+
+	if edmType == edmDouble || strings.ContainsAny(raw, ".eE") {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+			return f
+		}
+	}
+
+	if edmType == edmInt64 {
+		if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return i
+		}
+	}
+
+	if i, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		return int32(i)
+	}
+
+	if f, err := strconv.ParseFloat(raw, 64); err == nil {
+		return f
+	}
+
+	return n
+}
+
+func toDouble(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int32:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case string:
+		f, err := strconv.ParseFloat(x, 64)
+		return f, err == nil
+	default:
+		return 0, false
 	}
 }
 

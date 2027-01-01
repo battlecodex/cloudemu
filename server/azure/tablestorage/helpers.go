@@ -1,13 +1,21 @@
 package tablestorage
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 
 	driver "github.com/stackshy/cloudemu/v2/services/tablestorage/driver"
+)
+
+const (
+	odataTypeSuffix = "@odata.type"
+	edmDouble       = "Edm.Double"
 )
 
 // tableNameFromDelete extracts "name" from a "Tables('name')" path.
@@ -112,20 +120,69 @@ func unquote(s string) string {
 
 // entityToJSON copies an entity's properties into a fresh JSON map. The
 // PartitionKey/RowKey and user properties round-trip verbatim, except an
-// Edm.Int64 (stored as a native int64) is rendered as a JSON string, which is
-// how Table Storage encodes 64-bit integers on the wire.
+// Edm.Int64 (stored as a native int64) is rendered as a JSON string and an
+// Edm.Double (stored as float64) is rendered with a decimal point or exponent
+// even when its value is a whole number (e.g. 1.0), matching Azure Table wire
+// format.
 func entityToJSON(e driver.Entity) map[string]any {
 	out := make(map[string]any, len(e)+1)
 	for k, v := range e {
-		if n, ok := v.(int64); ok {
+		switch n := v.(type) {
+		case int64:
 			out[k] = strconv.FormatInt(n, 10)
-			continue
-		}
+		case float64:
+			out[k] = formatDouble(n)
+		case json.Number:
+			if e[k+odataTypeSuffix] == edmDouble {
+				if f, err := n.Float64(); err == nil {
+					out[k] = formatDouble(f)
+					continue
+				}
+			}
 
-		out[k] = v
+			out[k] = n
+		default:
+			out[k] = v
+		}
 	}
 
 	return out
+}
+
+// formatDouble renders v as a JSON number containing a decimal point or
+// exponent so clients and Azure Table parsers recognize whole Doubles (e.g. 1.0)
+// as Edm.Double rather than Edm.Int32.
+func formatDouble(v float64) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+
+	s := string(b)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+
+	return json.Number(s)
+}
+
+// decodeEntityJSON unmarshals a JSON entity while preserving numeric literal
+// formatting via json.Number so 1.0 (Edm.Double) stays distinct from 1
+// (Edm.Int32).
+func decodeEntityJSON(data []byte) (driver.Entity, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+
+	var ent driver.Entity
+	if err := dec.Decode(&ent); err != nil {
+		return nil, err
+	}
+
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("unexpected trailing data in entity JSON")
+	}
+
+	return ent, nil
 }
 
 // atoiDefault parses s as an int, returning def when s is empty or invalid.

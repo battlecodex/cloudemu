@@ -237,8 +237,8 @@ func pick(ifMatch string, whenSet, whenUnset driver.BatchOpType) driver.BatchOpT
 }
 
 func decodeEntity(body []byte) (driver.Entity, error) {
-	var ent driver.Entity
-	if err := json.Unmarshal(body, &ent); err != nil {
+	ent, err := decodeEntityJSON(body)
+	if err != nil {
 		return nil, fmt.Errorf("malformed entity in change set: %w", err)
 	}
 
