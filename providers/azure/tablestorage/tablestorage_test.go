@@ -403,3 +403,40 @@ func TestCheckTable(t *testing.T) {
 		t.Errorf("policies of a missing table: err = %v, want TableNotFound", err)
 	}
 }
+
+// TestApplyBatchMixedTablesRejected covers #2577 (AZ-300): a batch whose ops
+// name different tables (or a table other than the batch target) is refused
+// with InvalidArgument before any op runs.
+func TestApplyBatchMixedTablesRejected(t *testing.T) {
+	ctx := context.Background()
+	m := newMock(t)
+
+	for _, name := range []string{"nums", "people"} {
+		if err := m.CreateTable(ctx, name); err != nil {
+			t.Fatalf("CreateTable %s: %v", name, err)
+		}
+	}
+
+	ops := []driver.BatchOp{
+		{Type: driver.BatchInsert, Table: "nums", PartitionKey: "t", RowKey: "1", Entity: driver.Entity{"PartitionKey": "t", "RowKey": "1"}},
+		{Type: driver.BatchInsert, Table: "people", PartitionKey: "t", RowKey: "2", Entity: driver.Entity{"PartitionKey": "t", "RowKey": "2"}},
+	}
+
+	if _, err := m.ApplyBatch(ctx, "nums", ops); !cerrors.IsInvalidArgument(err) {
+		t.Fatalf("mixed-table batch err = %v, want InvalidArgument", err)
+	}
+
+	for _, check := range []struct{ table, rk string }{{"nums", "1"}, {"people", "2"}} {
+		if _, err := m.GetEntity(ctx, check.table, "t", check.rk); !cerrors.IsNotFound(err) {
+			t.Errorf("%s/%s present after refused batch (err=%v), want NotFound", check.table, check.rk, err)
+		}
+	}
+
+	mismatch := []driver.BatchOp{
+		{Type: driver.BatchInsert, Table: "people", PartitionKey: "t", RowKey: "1", Entity: driver.Entity{"PartitionKey": "t", "RowKey": "1"}},
+	}
+
+	if _, err := m.ApplyBatch(ctx, "nums", mismatch); !cerrors.IsInvalidArgument(err) {
+		t.Fatalf("mismatched-table batch err = %v, want InvalidArgument", err)
+	}
+}

@@ -213,3 +213,89 @@ func TestBatchDuplicateEntityRejected(t *testing.T) {
 		t.Fatalf("duplicate-entity batch response = %q, want InvalidDuplicateRow", got)
 	}
 }
+
+// TestBatchMixedTablesRejected covers #2577 (AZ-300): a $batch whose sub-ops
+// name two different tables is rejected and changes neither table.
+func TestBatchMixedTablesRejected(t *testing.T) {
+	ctx := context.Background()
+	client, ts := newTableClient(t, "nums")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/Tables", strings.NewReader(`{"TableName":"people"}`))
+	if err != nil {
+		t.Fatalf("new create table request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("create table people: %v", err)
+	}
+	resp.Body.Close()
+
+	buildMixed := func(innerReqs []string) (string, []byte) {
+		var cs bytes.Buffer
+		cw := multipart.NewWriter(&cs)
+
+		for _, raw := range innerReqs {
+			part, perr := cw.CreatePart(textproto.MIMEHeader{
+				"Content-Type":              {"application/http"},
+				"Content-Transfer-Encoding": {"binary"},
+			})
+			if perr != nil {
+				t.Fatalf("create part: %v", perr)
+			}
+
+			_, _ = io.WriteString(part, raw)
+		}
+
+		_ = cw.Close()
+
+		var batch bytes.Buffer
+		bw := multipart.NewWriter(&batch)
+		part, perr := bw.CreatePart(textproto.MIMEHeader{
+			"Content-Type": {"multipart/mixed; boundary=" + cw.Boundary()},
+		})
+		if perr != nil {
+			t.Fatalf("create batch part: %v", perr)
+		}
+
+		_, _ = part.Write(cs.Bytes())
+		_ = bw.Close()
+
+		return "multipart/mixed; boundary=" + bw.Boundary(), batch.Bytes()
+	}
+
+	ent1 := `{"PartitionKey":"t","RowKey":"1"}`
+	ent2 := `{"PartitionKey":"t","RowKey":"2"}`
+	ct, body := buildMixed([]string{
+		fmt.Sprintf("POST /nums HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s\r\n", len(ent1), ent1),
+		fmt.Sprintf("POST /people HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s\r\n", len(ent2), ent2),
+	})
+
+	if got := postRawBatch(t, ts.URL, ct, body); !strings.Contains(got, "same table") {
+		t.Errorf("mixed-table insert batch response = %q, want same table error", got)
+	}
+
+	if _, err := client.GetEntity(ctx, "t", "1", nil); err == nil {
+		t.Errorf("row nums/t/1 created despite mixed-table batch")
+	}
+
+	// Seed rows and verify a mixed-table delete batch deletes nothing.
+	if _, err := client.AddEntity(ctx, marshalEntity(t, "u", "1", nil), nil); err != nil {
+		t.Fatalf("seed nums/u/1: %v", err)
+	}
+
+	ct, body = buildMixed([]string{
+		"DELETE /nums(PartitionKey='u',RowKey='1') HTTP/1.1\r\nIf-Match: *\r\nContent-Length: 0\r\n\r\n",
+		"DELETE /people(PartitionKey='u',RowKey='2') HTTP/1.1\r\nIf-Match: *\r\nContent-Length: 0\r\n\r\n",
+	})
+
+	if got := postRawBatch(t, ts.URL, ct, body); !strings.Contains(got, "same table") {
+		t.Errorf("mixed-table delete batch response = %q, want same table error", got)
+	}
+
+	if _, err := client.GetEntity(ctx, "u", "1", nil); err != nil {
+		t.Errorf("row nums/u/1 deleted despite mixed-table batch: %v", err)
+	}
+}

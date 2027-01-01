@@ -92,9 +92,10 @@ const (
 )
 
 // BatchOp is one sub-operation of an entity group transaction. All ops in a
-// transaction share a PartitionKey.
+// transaction share a table and a PartitionKey.
 type BatchOp struct {
 	Type         BatchOpType
+	Table        string
 	PartitionKey string
 	RowKey       string
 	Entity       Entity

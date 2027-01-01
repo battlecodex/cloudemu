@@ -90,16 +90,18 @@ func parseBatch(w http.ResponseWriter, r *http.Request, account string) ([]drive
 			return nil, "", oerr
 		}
 
+		// A path-style change set addresses its entities as /{account}/{table}(…).
+		if account != "" {
+			opTable = strings.TrimPrefix(opTable, account+"/")
+		}
+
+		op.Table = tableKey(account, opTable)
+
 		if table == "" {
 			table = opTable
 		}
 
 		ops = append(ops, op)
-	}
-
-	// A path-style change set addresses its entities as /{account}/{table}(…).
-	if account != "" {
-		table = strings.TrimPrefix(table, account+"/")
 	}
 
 	return ops, table, nil
