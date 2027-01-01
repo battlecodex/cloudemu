@@ -273,8 +273,12 @@ func (m *Mock) updateLocked(
 	return existing.etag, nil
 }
 
-// DeleteEntity removes an entity, honoring the If-Match precondition.
+// DeleteEntity removes an entity, requiring and honoring the If-Match precondition.
 func (m *Mock) DeleteEntity(_ context.Context, table, partitionKey, rowKey, ifMatch string) error {
+	if ifMatch == "" {
+		return errDeleteRequiresIfMatch()
+	}
+
 	td, err := m.table(table)
 	if err != nil {
 		return err
@@ -286,8 +290,16 @@ func (m *Mock) DeleteEntity(_ context.Context, table, partitionKey, rowKey, ifMa
 	return deleteLocked(td, partitionKey, rowKey, ifMatch)
 }
 
+func errDeleteRequiresIfMatch() error {
+	return errors.New(errors.InvalidArgument, "If-Match header is required to delete an entity")
+}
+
 // deleteLocked deletes one entity; td.mu must be held.
 func deleteLocked(td *tableData, partitionKey, rowKey, ifMatch string) error {
+	if ifMatch == "" {
+		return errDeleteRequiresIfMatch()
+	}
+
 	key := entityKey(partitionKey, rowKey)
 
 	existing, ok := td.entities[key]

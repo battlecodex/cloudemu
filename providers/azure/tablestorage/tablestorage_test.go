@@ -403,3 +403,42 @@ func TestCheckTable(t *testing.T) {
 		t.Errorf("policies of a missing table: err = %v, want TableNotFound", err)
 	}
 }
+
+// TestDeleteRequiresIfMatch covers #2578 (AZ-307): DeleteEntity and batch
+// deletes refuse an empty If-Match with InvalidArgument and keep the rows.
+func TestDeleteRequiresIfMatch(t *testing.T) {
+	ctx := context.Background()
+	m := newMock(t)
+
+	if err := m.CreateTable(ctx, "nums"); err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+
+	seed(t, m, "nums", "p", "1", nil)
+	seed(t, m, "nums", "p", "2", nil)
+
+	if err := m.DeleteEntity(ctx, "nums", "p", "1", ""); !cerrors.IsInvalidArgument(err) {
+		t.Fatalf("DeleteEntity without If-Match: err = %v, want InvalidArgument", err)
+	}
+
+	if _, err := m.GetEntity(ctx, "nums", "p", "1"); err != nil {
+		t.Fatalf("entity 1 missing after refused delete: %v", err)
+	}
+
+	// Wildcard If-Match succeeds.
+	if err := m.DeleteEntity(ctx, "nums", "p", "1", driver.MatchAny); err != nil {
+		t.Fatalf("DeleteEntity with If-Match *: %v", err)
+	}
+
+	// Batch delete without If-Match fails with InvalidArgument and keeps row 2.
+	_, err := m.ApplyBatch(ctx, "nums", []driver.BatchOp{
+		{Type: driver.BatchDelete, PartitionKey: "p", RowKey: "2", IfMatch: ""},
+	})
+	if !cerrors.IsInvalidArgument(err) {
+		t.Fatalf("ApplyBatch delete without If-Match: err = %v, want InvalidArgument", err)
+	}
+
+	if _, err := m.GetEntity(ctx, "nums", "p", "2"); err != nil {
+		t.Fatalf("entity 2 missing after refused batch delete: %v", err)
+	}
+}
