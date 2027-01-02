@@ -99,47 +99,83 @@ func TestUpdatePreservesComputedAndLocation(t *testing.T) {
 	m := newMock()
 	created := createStd(t, m)
 
-	// PATCH only tags: everything else preserved, computed unchanged.
-	patched, isNew, err := m.CreateOrUpdate(context.Background(), "sub", "rg", "fs1", "westus",
+	// Changing location on update is rejected with InvalidArgument.
+	if _, _, err := m.CreateOrUpdate(context.Background(), "sub", "rg", "fs1", "westus",
+		&driver.Input{Tags: map[string]string{"env": "prod"}}); !cerrors.IsInvalidArgument(err) {
+		t.Fatalf("location change err = %v, want InvalidArgument", err)
+	}
+
+	// Same location with omitted optional fields replaces them while keeping
+	// create-only and computed fields stable.
+	updated, isNew, err := m.CreateOrUpdate(context.Background(), "sub", "rg", "fs1", "eastus",
 		&driver.Input{Tags: map[string]string{"env": "prod"}})
 	if err != nil || isNew {
 		t.Fatalf("update: err=%v isNew=%v", err, isNew)
 	}
 
-	if patched.Location != "eastus" {
-		t.Errorf("location mutated to %q, want eastus (immutable)", patched.Location)
+	if updated.Location != "eastus" {
+		t.Errorf("location mutated to %q, want eastus (immutable)", updated.Location)
 	}
 
-	if patched.MgsAddress != created.MgsAddress {
-		t.Errorf("mgsAddress changed on update: %q vs %q", patched.MgsAddress, created.MgsAddress)
+	if updated.MgsAddress != created.MgsAddress {
+		t.Errorf("mgsAddress changed on update: %q vs %q", updated.MgsAddress, created.MgsAddress)
 	}
 
-	if patched.Sku == nil || patched.Sku.Name != "AMLFS-Durable-Premium-125" {
-		t.Errorf("sku not preserved on tag-only patch: %+v", patched.Sku)
+	if updated.Sku == nil || updated.Sku.Name != "AMLFS-Durable-Premium-125" {
+		t.Errorf("sku not preserved on update: %+v", updated.Sku)
 	}
 
-	if patched.StorageCapacityTiB != 16 {
-		t.Errorf("storageCapacity not preserved: %v", patched.StorageCapacityTiB)
+	if updated.StorageCapacityTiB != 16 {
+		t.Errorf("storageCapacity not preserved: %v", updated.StorageCapacityTiB)
 	}
 
-	if patched.Tags["env"] != "prod" {
-		t.Errorf("tags not replaced: %v", patched.Tags)
+	if updated.Tags["env"] != "prod" {
+		t.Errorf("tags not replaced: %v", updated.Tags)
+	}
+
+	if updated.MaintenanceWindow != nil {
+		t.Errorf("omitted maintenanceWindow was kept on PUT: %+v", updated.MaintenanceWindow)
 	}
 }
 
-func TestUpdateRecomputesThroughput(t *testing.T) {
+func TestUpdateRejectsImmutableFields(t *testing.T) {
 	m := newMock()
-	createStd(t, m)
 
-	updated, _, err := m.CreateOrUpdate(context.Background(), "sub", "rg", "fs1", "eastus",
-		&driver.Input{StorageCapacityTiB: f64(32)})
-	if err != nil {
-		t.Fatalf("update: %v", err)
+	in := standardInput()
+	in.Hsm = &driver.HsmSettings{Container: "c1", LoggingContainer: "log1"}
+
+	if _, _, err := m.CreateOrUpdate(context.Background(), "sub", "rg", "fs1", "eastus", in); err != nil {
+		t.Fatalf("create: %v", err)
 	}
 
-	// 32 TiB * 125 = 4000.
-	if updated.ThroughputProvisionedMBps != 4000 {
-		t.Errorf("throughput = %d, want 4000", updated.ThroughputProvisionedMBps)
+	cases := map[string]struct {
+		loc string
+		in  *driver.Input
+	}{
+		"location": {loc: "westus", in: &driver.Input{}},
+		"sku":      {loc: "eastus", in: &driver.Input{Sku: &driver.Sku{Name: "AMLFS-Durable-Premium-40"}}},
+		"zones":    {loc: "eastus", in: &driver.Input{Zones: []string{"2"}}},
+		"capacity": {loc: "eastus", in: &driver.Input{StorageCapacityTiB: f64(-8)}},
+		"subnet":   {loc: "eastus", in: &driver.Input{FilesystemSubnet: str("other")}},
+		"hsm":      {loc: "eastus", in: &driver.Input{Hsm: &driver.HsmSettings{Container: "zz"}}},
+	}
+
+	for name, tc := range cases {
+		if _, _, err := m.CreateOrUpdate(context.Background(), "sub", "rg", "fs1", tc.loc, tc.in); !cerrors.IsInvalidArgument(err) {
+			t.Errorf("%s change err = %v, want InvalidArgument", name, err)
+		}
+	}
+
+	// Verify none of the rejected updates mutated stored state.
+	got, err := m.Get(context.Background(), "sub", "rg", "fs1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+
+	if got.Location != "eastus" || got.Sku.Name != "AMLFS-Durable-Premium-125" ||
+		got.StorageCapacityTiB != 16 || got.ThroughputProvisionedMBps != 2000 ||
+		got.Hsm == nil || got.Hsm.Container != "c1" {
+		t.Errorf("stored resource mutated after refused updates: %+v", got)
 	}
 }
 

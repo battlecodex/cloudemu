@@ -151,6 +151,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request, rp *azurearm.Re
 	}
 
 	in := inputFromRequest(&req)
+	mergePatch(&existing, &in)
 
 	s, _, err := h.store.CreateOrUpdate(
 		r.Context(), rp.Subscription, rp.ResourceGroup, rp.ResourceName, existing.Location, &in)
@@ -160,6 +161,26 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request, rp *azurearm.Re
 	}
 
 	azurearm.WriteJSON(w, http.StatusOK, toResponse(&s))
+}
+
+// mergePatch preserves mutable fields that the PATCH request omitted so
+// CreateOrUpdate can implement full-replace semantics for PUT.
+func mergePatch(existing *driver.AmlFilesystem, in *driver.Input) {
+	if in.Tags == nil {
+		in.Tags = existing.Tags
+	}
+
+	if in.MaintenanceWindow == nil {
+		in.MaintenanceWindow = existing.MaintenanceWindow
+	}
+
+	if in.Encryption == nil {
+		in.Encryption = existing.Encryption
+	}
+
+	if in.Hsm == nil {
+		in.Hsm = existing.Hsm
+	}
 }
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request, rp *azurearm.ResourcePath) {

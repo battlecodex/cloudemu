@@ -333,3 +333,93 @@ func TestIdentityRoundTrip(t *testing.T) {
 		t.Errorf("throughput = %d, want 1920", got.Properties.ThroughputProvisionedMBps)
 	}
 }
+
+// TestPatchAndPutRejectImmutableFieldsAndPutReplaces covers #2563 (AZ-319, AZ-321).
+func TestPatchAndPutRejectImmutableFieldsAndPutReplaces(t *testing.T) {
+	srv := newServer(t)
+	path := basePath + "fs1" + apiVer
+	subnet := "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/virtualNetworks/v1/subnets/s1"
+
+	create := `{
+	  "location": "eastus",
+	  "tags": {"a": "1"},
+	  "sku": {"name": "AMLFS-Durable-Premium-250"},
+	  "zones": ["1"],
+	  "properties": {
+	    "hsm": {"settings": {"container": "c1", "loggingContainer": "log1"}},
+	    "storageCapacityTiB": 16,
+	    "filesystemSubnet": "` + subnet + `",
+	    "maintenanceWindow": {"dayOfWeek": "Friday", "timeOfDayUTC": "22:00"}
+	  }
+	}`
+
+	if code, raw := do(t, srv, http.MethodPut, path, create); code != http.StatusCreated {
+		t.Fatalf("create: %d (%s)", code, raw)
+	}
+
+	// PATCH changing create-only fields returns 400.
+	badPatches := []struct {
+		name string
+		body string
+	}{
+		{"sku/zones/capacity/subnet", `{"sku":{"name":"AMLFS-Durable-Premium-40"},"zones":["2"],` +
+			`"properties":{"storageCapacityTiB":-8,"filesystemSubnet":"other"}}`},
+		{"hsm", `{"properties":{"hsm":{"settings":{"container":"zz"}}}}`},
+	}
+
+	for _, tc := range badPatches {
+		if code, raw := do(t, srv, http.MethodPatch, path, tc.body); code != http.StatusBadRequest {
+			t.Errorf("PATCH %s status = %d (%s), want 400", tc.name, code, raw)
+		}
+	}
+
+	// PATCH updating mutable tags preserves maintenanceWindow and hsm.
+	code, raw := do(t, srv, http.MethodPatch, path, `{"tags":{"a":"2"}}`)
+	if code != http.StatusOK {
+		t.Fatalf("PATCH tags status = %d (%s), want 200", code, raw)
+	}
+
+	patched := decode(t, raw)
+	if patched.Tags["a"] != "2" || patched.Properties.MaintenanceWindow == nil || patched.Properties.Hsm == nil {
+		t.Errorf("PATCH tags did not merge properly: %+v", patched)
+	}
+
+	// PUT changing create-only fields or location returns 400.
+	badPuts := []struct {
+		name string
+		body string
+	}{
+		{"immutable fields", `{"location":"eastus","sku":{"name":"AMLFS-Durable-Premium-500"},"zones":["3"],` +
+			`"properties":{"storageCapacityTiB":48,"filesystemSubnet":"third"}}`},
+		{"location", `{"location":"westus","sku":{"name":"AMLFS-Durable-Premium-250"},"zones":["1"],` +
+			`"properties":{"storageCapacityTiB":16,"filesystemSubnet":"` + subnet + `"}}`},
+	}
+
+	for _, tc := range badPuts {
+		if code, raw := do(t, srv, http.MethodPut, path, tc.body); code != http.StatusBadRequest {
+			t.Errorf("PUT %s status = %d (%s), want 400", tc.name, code, raw)
+		}
+	}
+
+	// PUT with matching create-only values and omitted optional fields replaces them.
+	replace := `{"location":"eastus","sku":{"name":"AMLFS-Durable-Premium-250"},"zones":["1"],` +
+		`"properties":{"storageCapacityTiB":16,"filesystemSubnet":"` + subnet + `"}}`
+
+	code, raw = do(t, srv, http.MethodPut, path, replace)
+	if code != http.StatusOK {
+		t.Fatalf("PUT replace status = %d (%s), want 200", code, raw)
+	}
+
+	replaced := decode(t, raw)
+	if len(replaced.Tags) != 0 {
+		t.Errorf("PUT replace kept old tags: %v", replaced.Tags)
+	}
+
+	if replaced.Properties.MaintenanceWindow != nil {
+		t.Errorf("PUT replace kept old maintenanceWindow: %+v", replaced.Properties.MaintenanceWindow)
+	}
+
+	if replaced.Properties.Hsm != nil {
+		t.Errorf("PUT replace kept old hsm: %+v", replaced.Properties.Hsm)
+	}
+}

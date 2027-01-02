@@ -109,7 +109,7 @@ func (m *Mock) CreateOrUpdate(_ context.Context, sub, rg, name, location string,
 	existing, existed := m.store.Get(k)
 	created := !existed
 
-	if err := validate(sub, rg, name, in, created); err != nil {
+	if err := validate(sub, rg, name, location, in, existing, created); err != nil {
 		return driver.AmlFilesystem{}, false, err
 	}
 
@@ -274,13 +274,13 @@ func (m *Mock) filter(pred func(*driver.AmlFilesystem) bool) []driver.AmlFilesys
 	return out
 }
 
-// applyInput overlays the mutable request fields onto s, leaving the immutable
-// location and computed fields untouched. A nil pointer/slice field means "not
-// supplied": the stored value is preserved, so a PATCH merges only what it names.
+// applyInput applies request fields onto s. Create-only fields (sku, zones,
+// storageCapacityTiB, filesystemSubnet) are only populated when supplied (and
+// validated unchanged on update); replaceable fields (tags, maintenanceWindow,
+// hsm, encryption) reflect the request so PUT clears omitted ones (PATCH merges
+// them in the handler before calling CreateOrUpdate).
 func applyInput(s *driver.AmlFilesystem, in *driver.Input) {
-	if in.Tags != nil {
-		s.Tags = maps.Clone(in.Tags)
-	}
+	s.Tags = maps.Clone(in.Tags)
 
 	if in.Sku != nil && in.Sku.Name != "" {
 		s.Sku = &driver.Sku{Name: in.Sku.Name}
@@ -301,15 +301,17 @@ func applyInput(s *driver.AmlFilesystem, in *driver.Input) {
 	if in.MaintenanceWindow != nil {
 		mw := *in.MaintenanceWindow
 		s.MaintenanceWindow = &mw
+	} else {
+		s.MaintenanceWindow = nil
 	}
 
 	if in.Hsm != nil {
 		s.Hsm = resolveHsm(in.Hsm)
+	} else {
+		s.Hsm = nil
 	}
 
-	if in.Encryption != nil {
-		s.Encryption = cloneEncryption(in.Encryption)
-	}
+	s.Encryption = cloneEncryption(in.Encryption)
 }
 
 // resolveHsm normalizes incoming HSM settings, defaulting the import prefix to
@@ -410,10 +412,10 @@ func octet(hexPair string) string {
 	return strconv.FormatUint(v%octetMod+octetBase, 10)
 }
 
-// validate rejects a create/update with missing required fields. On create the
-// sku name, storage capacity and filesystem subnet are required; a PATCH may
-// omit them (preserving the stored value), so they are enforced only on create.
-func validate(sub, rg, name string, in *driver.Input, created bool) error {
+// validate rejects a create/update with missing required fields or changed
+// create-only values. On create the sku name, storage capacity and filesystem
+// subnet are required; on update, location and create-only fields cannot change.
+func validate(sub, rg, name, location string, in *driver.Input, existing *driver.AmlFilesystem, created bool) error {
 	switch {
 	case sub == "":
 		return cerrors.New(cerrors.InvalidArgument, "subscription is required")
@@ -424,10 +426,42 @@ func validate(sub, rg, name string, in *driver.Input, created bool) error {
 	}
 
 	if !created {
-		return nil
+		return validateImmutable(existing, location, in)
 	}
 
 	return validateCreateRequired(in)
+}
+
+// validateImmutable rejects updates that try to change create-only fields or
+// the resource location.
+func validateImmutable(existing *driver.AmlFilesystem, location string, in *driver.Input) error {
+	switch {
+	case location != "" && !strings.EqualFold(location, existing.Location):
+		return cerrors.New(cerrors.InvalidArgument, "location cannot be changed after creation")
+	case in.Sku != nil && in.Sku.Name != "" && (existing.Sku == nil || in.Sku.Name != existing.Sku.Name):
+		return cerrors.New(cerrors.InvalidArgument, "sku.name cannot be changed after creation")
+	case in.Zones != nil && !slices.Equal(in.Zones, existing.Zones):
+		return cerrors.New(cerrors.InvalidArgument, "zones cannot be changed after creation")
+	case in.StorageCapacityTiB != nil && *in.StorageCapacityTiB != existing.StorageCapacityTiB:
+		return cerrors.New(cerrors.InvalidArgument, "storageCapacityTiB cannot be changed after creation")
+	case in.FilesystemSubnet != nil && *in.FilesystemSubnet != existing.FilesystemSubnet:
+		return cerrors.New(cerrors.InvalidArgument, "filesystemSubnet cannot be changed after creation")
+	case in.Hsm != nil && !hsmEqual(resolveHsm(in.Hsm), existing.Hsm):
+		return cerrors.New(cerrors.InvalidArgument, "hsm settings cannot be changed after creation")
+	default:
+		return nil
+	}
+}
+
+func hsmEqual(a, b *driver.HsmSettings) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return a.Container == b.Container &&
+		a.ImportPrefix == b.ImportPrefix &&
+		a.LoggingContainer == b.LoggingContainer &&
+		slices.Equal(a.ImportPrefixesInitial, b.ImportPrefixesInitial)
 }
 
 // validateCreateRequired enforces the fields real Azure requires on create.
